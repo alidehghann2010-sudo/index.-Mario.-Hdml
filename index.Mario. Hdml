@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<style>
+  body { margin: 0; display: flex; flex-direction: column; justify-content: center; align-items: center; height: 100vh; touch-action: none; overflow: hidden; font-family: 'Arial', sans-serif; background: #111; }
+  canvas { border: 4px solid #fff; max-width: 100vw; max-height: 65vh; background: #5c94fc; box-shadow: 0 0 20px rgba(255,255,255,0.3); }
+  #controls { display: flex; gap: 15px; margin-top: 10px; flex-wrap: wrap; justify-content: center; }
+  .btn { width: 70px; height: 70px; background: rgba(255,255,255,0.9); border-radius: 50%; border: 3px solid #fff; font-size: 30px; display: flex; justify-content: center; align-items: center; user-select: none; touch-action: none; box-shadow: 0 4px 8px rgba(0,0,0,0.5); font-weight: bold; color: #222; }
+  .btn:active { background: #aaa; transform: scale(0.9); }
+  .action-btn { width: 100px; height: 45px; border-radius: 25px; color: white; font-size: 16px; font-weight: bold; border: none; display: flex; justify-content: center; align-items: center; gap: 5px; box-shadow: 0 4px 8px rgba(0,0,0,0.5); user-select: none; touch-action: none; }
+  .action-btn:active { transform: scale(0.95); }
+  .btn-pause { background: #e74c3c; }
+  .btn-restart { background: #2ecc71; display: none; }
+  .btn-next { background: #3498db; display: none; }
+</style>
+</head>
+<body>
+<canvas id="game" width="700" height="450"></canvas>
+
+<div id="controls">
+  <div class="btn" id="btnLeft">◀</div>
+  <div class="btn" id="btnJump">⬆</div>
+  <div class="btn" id="btnRight">▶</div>
+</div>
+<div id="controls" style="margin-top: 5px;">
+  <div class="action-btn btn-pause" id="btnStop">⏸ توقف</div>
+  <div class="action-btn btn-restart" id="btnRestart">🔄 دوباره</div>
+  <div class="action-btn btn-next" id="btnNext">▶ ادامه</div>
+</div>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const btnStop = document.getElementById('btnStop');
+const btnRestart = document.getElementById('btnRestart');
+const btnNext = document.getElementById('btnNext');
+
+let audioCtx = null;
+let isMusicPlaying = false;
+let musicInterval = null;
+let highScore = localStorage.getItem('marioHighScore') ? parseInt(localStorage.getItem('marioHighScore')) : 0;
+
+function initAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+function playSound(freq, duration, vol=0.4, type='sine') {
+  try {
+    initAudio();
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.frequency.value = freq; osc.type = type;
+    gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + duration);
+    osc.start(audioCtx.currentTime); osc.stop(audioCtx.currentTime + duration);
+  } catch(e) {}
+}
+
+function playSoundEffect(type) {
+  if (type === 'jump') playSound(500, 0.15, 0.3, 'square');
+  else if (type === 'coin') playSound(900, 0.1, 0.3);
+  else if (type === 'mushroom') playSound(700, 0.2, 0.4, 'triangle');
+  else if (type === 'fire') playSound(1200, 0.1, 0.5, 'sawtooth');
+  else if (type === 'kill') playSound(300, 0.3, 0.4, 'square');
+  else if (type === 'win') { playSound(523, 0.2); setTimeout(()=>playSound(659, 0.2), 200); setTimeout(()=>playSound(784, 0.4), 400); }
+  else if (type === 'boss_hit') playSound(200, 0.2, 0.5, 'sawtooth');
+  else if (type === 'gameover') playSound(200, 0.5, 0.5, 'sawtooth');
+}
+
+function startBackgroundMusic() {
+  if (isMusicPlaying) return;
+  isMusicPlaying = true;
+  if (musicInterval) clearInterval(musicInterval);
+  let notes = [523, 523, 523, 659, 784, 659, 784, 523, 523, 659, 784, 1047];
+  let index = 0;
+  musicInterval = setInterval(() => {
+    if (isPaused || isGameOver || isWin || !isMusicPlaying) return;
+    playSound(notes[index], 0.15, 0.1);
+    index = (index + 1) % notes.length;
+  }, 250);
+}
+function stopBackgroundMusic() {
+  isMusicPlaying = false;
+  if (musicInterval) { clearInterval(musicInterval); musicInterval = null; }
+}
+
+// ==========================================
+// متغیرهای اصلی
+// ==========================================
+const GROUND = 400, GRAVITY = 0.6;
+let score = 0, level = 1, lives = 3, isPaused = false, isGameOver = false, isWin = false, deathTimer = 0, timer = 60, isStartMenu = true, fireCooldown = 0;
+let pipeCooldown = 0;
+let killCount = 0, mushroomCount = 0;
+let bossDefeated = false;
+
+let mario = { x: 50, y: 360, w: 30, h: 40, vy: 0, vx: 6, onGround: false, isBig: false, isFire: false, isInvincible: false, invTimer: 0 };
+let coins = [], enemies = [], blocks = [], mushrooms = [], particles = [], platforms = [], flag = null, fireworks = [], clouds = [], pipes = [], fireballs = [];
+let boss = null;
+
+let left = false, right = false, jump = false;
+const keys = {};
+document.addEventListener('keydown', e => keys[e.key] = true);
+document.addEventListener('keyup', e => keys[e.key] = false);
+document.getElementById('btnLeft').addEventListener('touchstart', e => { e.preventDefault(); left = true; });
+document.getElementById('btnLeft').addEventListener('touchend', e => { e.preventDefault(); left = false; });
+document.getElementById('btnRight').addEventListener('touchstart', e => { e.preventDefault(); right = true; });
+document.getElementById('btnRight').addEventListener('touchend', e => { e.preventDefault(); right = false; });
+document.getElementById('btnJump').addEventListener('touchstart', e => { e.preventDefault(); jump = true; });
+document.getElementById('btnJump').addEventListener('touchend', e => { e.preventDefault(); jump = false; });
+
+// ==========================================
+// تولید مرحله
+// ==========================================
+function generateLevel(lvl) {
+  let newCoins = [];
+  for (let i = 0; i < 6 + lvl; i++) {
+    newCoins.push({ x: 40 + i * 55, y: 280 + (i % 4) * 20, collected: false, type: (i % 3 === 0) ? 'silver' : 'gold' });
+  }
+  let newEnemies = [];
+  for (let i = 0; i < 3 + Math.floor(lvl / 2); i++) {
+    let speed = 2 + (lvl * 0.4);
+    newEnemies.push({ x: 100 + i * 120, y: 375, w: 25, h: 25, vx: (i % 2 === 0) ? speed : -speed, alive: true, type: 'ground' });
+  }
+  if (lvl >= 2) {
+    newEnemies.push({ x: 400, y: 200, w: 25, h: 25, vx: 3, vy: 2, alive: true, type: 'flying' });
+  }
+  
+  let newBlocks = [];
+  for (let i = 0; i < 3 + lvl; i++) {
+    newBlocks.push({ 
+      x: 80 + i * 150, 
+      y: 240, 
+      w: 30, h: 30, 
+      hit: false, 
+      hasMushroom: false, // بلوک‌ها دیگه قارچ ندارن
+      hasFire: (i === 1 && lvl >= 2) // بلوک دوم آتش داره
+    });
+  }
+
+  let newPlatforms = [];
+  newPlatforms.push({ x: 200, y: 220, w: 80, h: 15, vx: 2.5, minX: 100, maxX: 550 });
+  let newFlag = { x: 530, y: 360, w: 20, h: 40, reached: false };
+  let newClouds = [];
+  for (let i=0; i<6; i++) {
+    newClouds.push({ x: Math.random() * 700, y: 40 + Math.random() * 80, vx: 0.5 + Math.random() * 0.5, w: 60 + Math.random() * 40, h: 20 + Math.random() * 15 });
+  }
+  let newPipes = [];
+  if (lvl >= 2) {
+    newPipes.push({ x: 180, y: 375, w: 30, h: 25, id: 1 });
+    newPipes.push({ x: 480, y: 375, w: 30, h: 25, id: 2 });
+  }
+
+  // === مهم‌ترین تغییر: قارچ روی زمین ===
+  let newMushrooms = [ 
+    { x: 120, y: GROUND - 20, w: 20, h: 20, active: true, vy: 0, onGround: true } 
+  ];
+
+  let newBoss = { 
+    x: 510, y: 300, w: 60, h: 80, 
+    vx: 0, vy: 0, 
+    hp: 3, 
+    alive: lvl >= 1, 
+    phase: 0, 
+    timer: 0,
+    attackTimer: 0
+  };
+
+  return { coins: newCoins, enemies: newEnemies, blocks: newBlocks, platforms: newPlatforms, flag: newFlag, clouds: newClouds, pipes: newPipes, mushrooms: newMushrooms, boss: newBoss };
+}
+
+// ==========================================
+// مدیریت بازی
+// ==========================================
+function startGame() { isStartMenu = false; resetGame(); }
+function resetGame() {
+  // ریست کامل همه متغیرها
+  mario = { x: 50, y: 360, w: 30, h: 40, vy: 0, vx: 6, onGround: false, isBig: false, isFire: false, isInvincible: false, invTimer: 0 };
+  score = 0; level = 1; lives = 3; isPaused = false; isGameOver = false; isWin = false; deathTimer = 0; timer = 60; killCount = 0; mushroomCount = 0; bossDefeated = false;
+  particles = []; fireworks = []; fireballs = []; fireCooldown = 0; pipeCooldown = 0;
+  stopBackgroundMusic();
+  
+  // تولید داده‌های جدید لول ۱
+  let data = generateLevel(1);
+  coins = data.coins; enemies = data.enemies; blocks = data.blocks; platforms = data.platforms; flag = data.flag; clouds = data.clouds; pipes = data.pipes; mushrooms = data.mushrooms; boss = data.boss;
+  
+  btnStop.innerText = '⏸ توقف'; btnStop.style.display = 'flex'; btnRestart.style.display = 'none'; btnNext.style.display = 'none';
+  startBackgroundMusic();
+}
+
+function respawnMario() {
+  mario.x = 50; mario.y = 360; mario.vy = 0; mario.onGround = false;
+  mario.isBig = false; mario.isFire = false; mario.w = 30; mario.h = 40; mario.isInvincible = true; mario.invTimer = 90;
+  isGameOver = false; deathTimer = 0; timer = 60; fireballs = [];
+}
+
+function goToNextLevel() {
+  if (score > highScore) { highScore = score; localStorage.setItem('marioHighScore', highScore); }
+  level++; score += 1000; isWin = false; bossDefeated = false;
+  let data = generateLevel(level);
+  coins = data.coins; enemies = data.enemies; blocks = data.blocks; platforms = data.platforms; flag = data.flag; clouds = data.clouds; pipes = data.pipes; mushrooms = data.mushrooms; boss = data.boss;
+  mario.x = 50; mario.y = 360; mario.vy = 0; mario.isBig = false; mario.isFire = false; mario.w = 30; mario.h = 40;
+  particles = []; fireworks = []; fireballs = []; pipeCooldown = 0;
+  timer = 60; btnNext.style.display = 'none';
+  stopBackgroundMusic(); startBackgroundMusic();
+}
+
+function spawnParticles(x, y, color, count=12) {
+  for(let i=0; i<count; i++) {
+    particles.push({ x: x, y: y, vx: (Math.random() - 0.5) * 8, vy: (Math.random() - 0.5) * 8 - 3, life: 40 + Math.random() * 20, color: color, size: 4 + Math.random() * 6 });
+  }
+}
+function spawnFireworks() {
+  const colors = ['#ff0000', '#ffa500', '#ffff00', '#00ff00', '#0000ff', '#ff00ff'];
+  for(let i=0; i<50; i++) {
+    fireworks.push({ x: Math.random() * 700, y: Math.random() * 200, vx: (Math.random() - 0.5) * 6, vy: (Math.random() - 0.5) * 6 - 4, life: 60 + Math.random() * 40, color: colors[Math.floor(Math.random() * colors.length)] });
+  }
+}
+
+// ==========================================
+// حلقه فیزیک و برخورد
+// ==========================================
+function update() {
+  if (isStartMenu) return;
+  if (isPaused || isGameOver) return;
+  if (deathTimer > 0) { deathTimer--; return; }
+  if (fireCooldown > 0) fireCooldown--;
+  if (pipeCooldown > 0) pipeCooldown--;
+  if (mario.isInvincible) { mario.invTimer--; if (mario.invTimer <= 0) mario.isInvincible = false; }
+
+  timer -= 1/60;
+  if (timer <= 0) { lives--; if (lives <= 0) { isGameOver = true; stopBackgroundMusic(); playSoundEffect('gameover'); btnRestart.style.display = 'flex'; return; } respawnMario(); return; }
+
+  if (keys['ArrowRight'] || keys['d'] || right) mario.x += mario.vx;
+  if (keys['ArrowLeft'] || keys['a'] || left) mario.x -= mario.vx;
+
+  // === پرش بلندتر: -11 به -13 تغییر کرد ===
+  if ((keys['ArrowUp'] || keys['w'] || keys[' '] || jump) && mario.onGround) {
+    mario.vy = -13; 
+    mario.onGround = false; 
+    playSoundEffect('jump');
+  }
+
+  mario.vy += GRAVITY; mario.y += mario.vy;
+  if (mario.y + mario.h >= GROUND) { mario.y = GROUND - mario.h; mario.vy = 0; mario.onGround = true; }
+  if (mario.x < 0) mario.x = 0;
+  if (mario.x + mario.w > 700) mario.x = 700 - mario.w;
+
+  if (pipeCooldown <= 0) {
+    for (let p of pipes) {
+      if (mario.x < p.x + p.w && mario.x + mario.w > p.x && mario.y + mario.h >= p.y && mario.y + mario.h <= p.y + 10) {
+        let targetPipe = pipes.find(pp => pp.id !== p.id);
+        if (targetPipe) { mario.x = targetPipe.x + 2; mario.y = targetPipe.y - mario.h - 5; mario.vy = 0; pipeCooldown = 30; playSound(440, 0.2, 0.3); break; }
+      }
+    }
+  }
+
+  for (let p of platforms) {
+    p.x += p.vx; if (p.x < p.minX || p.x + p.w > p.maxX) p.vx *= -1;
+    if (mario.vy > 0 && mario.x + mario.w > p.x + 5 && mario.x < p.x + p.w - 5 && mario.y + mario.h >= p.y && mario.y + mario.h <= p.y + 20) {
+      mario.y = p.y - mario.h; mario.vy = 0; mario.onGround = true;
+    }
+  }
+
+  for (let c of clouds) { c.x += c.vx; if (c.x > 750) c.x = -c.w; }
+
+  for (let c of coins) {
+    if (!c.collected) {
+      if (mario.x < c.x + 20 && mario.x + mario.w > c.x && mario.y < c.y + 20 && mario.y + mario.h > c.y) {
+        c.collected = true;
+        if (c.type === 'gold') { score += 100; playSoundEffect('coin'); } 
+        else { score += 50; playSoundEffect('coin'); }
+      }
+    }
+  }
+
+  // === برخورد با قارچ روی زمین ===
+  for (let m of mushrooms) {
+    if (!m.active) continue;
+    if (mario.x < m.x + m.w && mario.x + mario.w > m.x && mario.y < m.y + m.h && mario.y + mario.h > m.y) {
+      m.active = false; 
+      mario.isBig = true; 
+      mario.w = 40; mario.h = 55; 
+      score += 200; mushroomCount++; 
+      playSoundEffect('mushroom'); 
+      spawnParticles(m.x, m.y, '#f1c40f');
+    }
+  }
+
+  // === برخورد با بلوک‌ها ===
+  for (let b of blocks) {
+    if (!b.hit) {
+      if (mario.vy < 0 && mario.x + mario.w > b.x && mario.x < b.x + b.w && mario.y >= b.y + b.h - 5 && mario.y <= b.y + b.h + 10) {
+        b.hit = true; playSound(1000, 0.1);
+        if (b.hasFire && mario.isBig) { 
+          mario.isFire = true; score += 300; playSoundEffect('fire'); spawnParticles(b.x, b.y, '#ff6b6b', 20);
+        } else { 
+          coins.push({ x: b.x + 5, y: b.y - 25, collected: false, type: 'gold' }); score += 100; 
+        }
+      }
+    }
+  }
+
+  // گلوله‌های آتش
+  if (mario.isFire && jump && fireCooldown <= 0) {
+    let dir = mario.vx >= 0 ? 1 : -1;
+    fireballs.push({ x: mario.x + (dir > 0 ? mario.w : -10), y: mario.y + 10, w: 15, h: 15, vx: dir * 9, vy: 0, life: 60 });
+    fireCooldown = 15; playSoundEffect('fire');
+  }
+  for (let i = fireballs.length - 1; i >= 0; i--) {
+    let fb = fireballs[i]; fb.x += fb.vx; fb.y += fb.vy; fb.vy += 0.3; fb.life--;
+    if (fb.life <= 0 || fb.x < 0 || fb.x > 700 || fb.y > GROUND) { fireballs.splice(i, 1); continue; }
+    for (let e of enemies) {
+      if (!e.alive) continue;
+      if (fb.x < e.x + e.w && fb.x + fb.w > e.x && fb.y < e.y + e.h && fb.y + fb.h > e.y) {
+        e.alive = false; score += 200; killCount++; playSoundEffect('kill'); spawnParticles(e.x + e.w/2, e.y + e.h/2, '#e74c3c'); fireballs.splice(i, 1); break;
+      }
+    }
+    if (boss && boss.alive) {
+      if (fb.x < boss.x + boss.w && fb.x + fb.w > boss.x && fb.y < boss.y + boss.h && fb.y + fb.h > boss.y) {
+        boss.hp--; playSoundEffect('boss_hit'); spawnParticles(boss.x + boss.w/2, boss.y + boss.h/2, '#f1c40f', 20); fireballs.splice(i, 1);
+        if (boss.hp <= 0) { boss.alive = false; bossDefeated = true; score += 1000; playSoundEffect('win'); spawnParticles(boss.x, boss.y, '#ff0000', 30); }
+      }
+    }
+  }
+
+  // دشمن‌های معمولی
+  for (let e of enemies) {
+    if (!e.alive) continue;
+    if (e.type === 'flying') { e.x += e.vx; e.y += e.vy; if (e.x < 0 || e.x + e.w > 700) e.vx *= -1; if (e.y < 150 || e.y > 250) e.vy *= -1; }
+    else { e.x += e.vx; if (e.x < 0 || e.x + e.w > 700) e.vx *= -1; }
+    if (mario.x < e.x + e.w && mario.x + mario.w > e.x && mario.y < e.y + e.h && mario.y + mario.h > e.y) {
+      if (mario.vy > 0 && mario.y + mario.h - e.y < 20) { e.alive = false; mario.vy = -8; score += 200; killCount++; playSoundEffect('kill'); spawnParticles(e.x + e.w/2, e.y + e.h/2, '#8d6e63'); }
+      else if (mario.isBig || mario.isFire) { e.alive = false; score += 200; killCount++; playSoundEffect('kill'); spawnParticles(e.x + e.w/2, e.y + e.h/2, '#8d6e63'); }
+      else if (!mario.isInvincible) { lives--; if (lives <= 0) { isGameOver = true; stopBackgroundMusic(); playSoundEffect('gameover'); btnRestart.style.display = 'flex'; return; } deathTimer = 30; respawnMario(); return; }
+    }
+  }
+
+  // برخورد با باس
+  if (boss && boss.alive) {
+    boss.timer += 0.02;
+    boss.y = 300 + Math.sin(boss.timer * 2) * 20;
+    boss.x += Math.sin(boss.timer) * 0.5;
+
+    if (mario.x < boss.x + boss.w && mario.x + mario.w > boss.x && mario.y < boss.y + boss.h && mario.y + mario.h > boss.y) {
+      if (mario.vy > 0 && mario.y + mario.h - boss.y < 30) {
+        boss.hp--; mario.vy = -10; playSoundEffect('boss_hit'); spawnParticles(boss.x + boss.w/2, boss.y + boss.h/2, '#f1c40f', 20);
+        if (boss.hp <= 0) { boss.alive = false; bossDefeated = true; score += 1000; playSoundEffect('win'); spawnParticles(boss.x, boss.y, '#ff0000', 30); }
+      } else if (!mario.isInvincible) { lives--; if (lives <= 0) { isGameOver = true; stopBackgroundMusic(); playSoundEffect('gameover'); btnRestart.style.display = 'flex'; return; } deathTimer = 30; respawnMario(); return; }
+    }
+  }
+
+  // پرچم (بعد از کشتن باس)
+  if (flag && !flag.reached && bossDefeated) {
+    if (mario.x < flag.x + flag.w && mario.x + mario.w > flag.x && mario.y < flag.y + flag.h && mario.y + mario.h > flag.y) {
+      flag.reached = true; isWin = true; btnNext.style.display = 'flex'; stopBackgroundMusic(); playSoundEffect('win'); spawnFireworks();
+    }
+  }
+
+  // ذرات
+  for (let i = particles.length - 1; i >= 0; i--) { let p = particles[i]; p.x += p.vx; p.y += p.vy; p.vy += 0.3; p.life--; if (p.life <= 0) particles.splice(i, 1); }
+  for (let i = fireworks.length - 1; i >= 0; i--) { let f = fireworks[i]; f.x += f.vx; f.y += f.vy; f.vy += 0.1; f.life--; if (f.life <= 0) fireworks.splice(i, 1); }
+}
+
+// ==========================================
+// توابع رسم
+// ==========================================
+function drawMario() {
+  if (deathTimer > 0 && Math.floor(deathTimer / 5) % 2 === 0) return;
+  if (mario.isInvincible && Math.floor(mario.invTimer / 5) % 2 === 0) return;
+  const x = mario.x, y = mario.y, w = mario.w, h = mario.h;
+  if (mario.isBig || mario.isFire) { ctx.shadowBlur = 20; ctx.shadowColor = mario.isFire ? '#ff6b6b' : '#f1c40f'; }
+  if (mario.isFire) {
+    ctx.fillStyle = '#ff6b6b'; ctx.fillRect(x - 2, y, w + 4, h);
+    ctx.fillStyle = '#f1c40f'; ctx.fillRect(x + 2, y + 2, w - 4, 8);
+    ctx.fillStyle = '#e74c3c'; ctx.beginPath(); ctx.arc(x - 5, y + 15, 8, 0, Math.PI * 2); ctx.fill(); ctx.beginPath(); ctx.arc(x + w + 5, y + 15, 8, 0, Math.PI * 2); ctx.fill();
+  } else if (mario.isBig) {
+    ctx.fillStyle = '#c62828'; ctx.fillRect(x - 2, y, w + 4, 16);
+    ctx.fillStyle = '#ffccbc'; ctx.fillRect(x + 8, y + 4, w - 16, 16);
+    ctx.fillStyle = 'white'; ctx.fillRect(x + 10, y + 6, 8, 8); ctx.fillRect(x + w - 18, y + 6, 8, 8);
+    ctx.fillStyle = 'black'; ctx.fillRect(x + 13, y + 9, 4, 4); ctx.fillRect(x + w - 17, y + 9, 4, 4);
+    ctx.fillStyle = '#e53935'; ctx.fillRect(x, y + 18, w, h - 28);
+    ctx.fillStyle = '#1e88e5'; ctx.fillRect(x + 2, y + h - 18, w - 4, 18);
+    ctx.fillStyle = '#6d4c41'; ctx.fillRect(x, y + h - 8, 16, 8); ctx.fillRect(x + w - 16, y + h - 8, 16, 8);
+  } else {
+    ctx.fillStyle = '#c62828'; ctx.fillRect(x - 2, y, w + 4, 12);
+    ctx.fillStyle = '#ffccbc'; ctx.fillRect(x + 6, y + 2, w - 12, 12);
+    ctx.fillStyle = 'white'; ctx.fillRect(x + 8, y + 4, 6, 6); ctx.fillRect(x + w - 14, y + 4, 6, 6);
+    ctx.fillStyle = 'black'; ctx.fillRect(x + 10, y + 6, 3, 3); ctx.fillRect(x + w - 12, y + 6, 3, 3);
+    ctx.fillStyle = '#e53935'; ctx.fillRect(x, y + 12, w, h - 22);
+    ctx.fillStyle = '#1e88e5'; ctx.fillRect(x + 2, y + h - 14, w - 4, 14);
+    ctx.fillStyle = '#6d4c41'; ctx.fillRect(x, y + h - 6, 12, 6); ctx.fillRect(x + w - 12, y + h - 6, 12, 6);
+  }
+  ctx.shadowBlur = 0;
+}
+function drawEnemy(e) {
+  if (!e.alive) return;
+  ctx.fillStyle = '#8d6e63'; ctx.fillRect(e.x, e.y, e.w, e.h);
+  if (e.type === 'flying') { ctx.fillStyle = '#e67e22'; ctx.fillRect(e.x - 5, e.y - 5, 5, 5); ctx.fillRect(e.x + e.w, e.y - 5, 5, 5); }
+  ctx.fillStyle = 'white'; ctx.fillRect(e.x + 4, e.y + 4, 6, 6); ctx.fillRect(e.x + e.w - 10, e.y + 4, 6, 6);
+  ctx.fillStyle = 'black'; ctx.fillRect(e.x + 6, e.y + 6, 3, 3); ctx.fillRect(e.x + e.w - 8, e.y + 6, 3, 3);
+}
+function drawBoss() {
+  if (!boss || !boss.alive) return;
+  ctx.fillStyle = '#8d6e63'; ctx.fillRect(530, 260, 60, 140);
+  ctx.fillStyle = '#5d4037'; ctx.fillRect(520, 250, 80, 15);
+  ctx.fillStyle = '#5d4037'; ctx.fillRect(535, 230, 10, 30); ctx.fillRect(575, 230, 10, 30);
+  ctx.fillStyle = '#e74c3c'; ctx.fillRect(boss.x, boss.y, boss.w, boss.h);
+  ctx.fillStyle = '#f1c40f'; ctx.beginPath(); ctx.arc(boss.x + 15, boss.y + 15, 15, 0, Math.PI * 2); ctx.fill(); ctx.beginPath(); ctx.arc(boss.x + boss.w - 15, boss.y + 15, 15, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'black'; ctx.fillRect(boss.x + 10, boss.y + 25, 10, 20); ctx.fillRect(boss.x + boss.w - 20, boss.y + 25, 10, 20);
+  ctx.fillStyle = 'white'; ctx.font = 'bold 20px Arial'; ctx.textAlign = 'center';
+  ctx.fillText('❤️'.repeat(boss.hp), boss.x + boss.w/2, boss.y - 15);
+}
+function drawStartMenu() {
+  ctx.fillStyle = '#1a1a2e'; ctx.fillRect(0, 0, 700, 450);
+  ctx.fillStyle = '#f1c40f'; ctx.font = 'bold 70px Arial'; ctx.textAlign = 'center';
+  ctx.fillText('SUPER MARIO', 350, 150);
+  ctx.fillStyle = 'white'; ctx.font = 'bold 35px Arial'; ctx.fillText('نسخه ۶.۴', 350, 210);
+  ctx.fillStyle = '#2ecc71'; ctx.fillRect(250, 260, 200, 60);
+  ctx.fillStyle = 'white'; ctx.font = 'bold 30px Arial'; ctx.fillText('شروع بازی', 350, 300);
+  ctx.fillStyle = '#e74c3c'; ctx.fillRect(250, 340, 200, 60);
+  ctx.fillStyle = 'white'; ctx.font = 'bold 25px Arial'; ctx.fillText('راهنما', 350, 380);
+  ctx.fillStyle = '#f39c12'; ctx.font = 'bold 22px Arial'; ctx.fillText('🏆 High Score: ' + highScore, 350, 435);
+}
+function draw() {
+  if (isStartMenu) { drawStartMenu(); return; }
+  const skyColors = ['#5c94fc', '#ff9f43', '#2c3e50', '#e74c3c', '#9b59b6'];
+  let colorIndex = (level - 1) % skyColors.length;
+  ctx.fillStyle = skyColors[colorIndex]; ctx.fillRect(0, 0, 700, 450);
+  ctx.fillStyle = '#2e7d32'; ctx.fillRect(0, GROUND, 700, 30);
+
+  for (let c of clouds) {
+    ctx.fillStyle = 'rgba(255,255,255,0.8)'; ctx.beginPath(); ctx.arc(c.x, c.y, c.h/2, 0, Math.PI * 2); ctx.arc(c.x + c.w/3, c.y - c.h/4, c.h/2, 0, Math.PI * 2); ctx.arc(c.x + c.w/1.5, c.y, c.h/2, 0, Math.PI * 2); ctx.fill();
+  }
+
+  if (flag && !flag.reached) {
+    ctx.fillStyle = '#7f8c8d'; ctx.fillRect(flag.x + 8, flag.y, 4, 40);
+    ctx.fillStyle = '#e74c3c'; ctx.fillRect(flag.x, flag.y, 20, 15);
+    ctx.fillStyle = 'white'; ctx.font = 'bold 10px Arial'; ctx.textAlign = 'center'; ctx.fillText('★', flag.x + 10, flag.y + 10);
+  }
+
+  for (let p of pipes) {
+    ctx.fillStyle = '#2e7d32'; ctx.fillRect(p.x, p.y, p.w, p.h); ctx.fillStyle = '#27ae60'; ctx.fillRect(p.x - 5, p.y - 5, p.w + 10, 10); ctx.strokeStyle = '#1e5631'; ctx.lineWidth = 2; ctx.strokeRect(p.x, p.y, p.w, p.h);
+  }
+
+  for (let p of platforms) { ctx.fillStyle = '#7f8c8d'; ctx.fillRect(p.x, p.y, p.w, p.h); ctx.strokeStyle = '#333'; ctx.lineWidth = 2; ctx.strokeRect(p.x, p.y, p.w, p.h); }
+
+  for (let b of blocks) {
+    ctx.fillStyle = b.hit ? '#888' : '#f1c40f'; ctx.fillRect(b.x, b.y, b.w, b.h); ctx.strokeStyle = '#333'; ctx.lineWidth = 2; ctx.strokeRect(b.x, b.y, b.w, b.h);
+    if (!b.hit) { ctx.fillStyle = 'white'; ctx.font = 'bold 16px Arial'; ctx.textAlign = 'center'; ctx.fillText('?', b.x + b.w/2, b.y + b.h/2 + 6); }
+  }
+
+  for (let c of coins) {
+    if (!c.collected) {
+      ctx.fillStyle = c.type === 'gold' ? '#ffd700' : '#bdc3c7'; ctx.beginPath(); ctx.arc(c.x + 10, c.y + 10, 12, 0, Math.PI * 2); ctx.fill(); ctx.strokeStyle = c.type === 'gold' ? '#f9a825' : '#7f8c8d'; ctx.lineWidth = 2; ctx.stroke();
+    }
+  }
+
+  // رسم قارچ روی زمین
+  for (let m of mushrooms) {
+    if (!m.active) continue;
+    ctx.fillStyle = '#e74c3c'; ctx.fillRect(m.x, m.y, m.w, m.h);
+    ctx.fillStyle = 'white'; ctx.fillRect(m.x + 4, m.y + 4, 12, 8);
+    ctx.fillStyle = '#333'; ctx.fillRect(m.x + 6, m.y + 8, 3, 3); ctx.fillRect(m.x + 12, m.y + 8, 3, 3);
+  }
+
+  for (let fb of fireballs) { ctx.fillStyle = '#ff6b6b'; ctx.beginPath(); ctx.arc(fb.x + fb.w/2, fb.y + fb.h/2, 10, 0, Math.PI * 2); ctx.fill(); ctx.fillStyle = '#f1c40f'; ctx.beginPath(); ctx.arc(fb.x + fb.w/2 - 3, fb.y + fb.h/2 - 3, 5, 0, Math.PI * 2); ctx.fill(); }
+
+  for (let p of particles) { ctx.globalAlpha = p.life / 40; ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, p.size, p.size); } ctx.globalAlpha = 1;
+  for (let f of fireworks) { ctx.globalAlpha = f.life / 60; ctx.fillStyle = f.color; ctx.beginPath(); ctx.arc(f.x, f.y, 6, 0, Math.PI * 2); ctx.fill(); } ctx.globalAlpha = 1;
+
+  for (let e of enemies) drawEnemy(e);
+  drawBoss();
+  drawMario();
+
+  ctx.fillStyle = 'white'; ctx.font = 'bold 18px Arial'; ctx.textAlign = 'left';
+  ctx.fillText('Level: ' + level, 10, 30); ctx.fillText('Score: ' + score, 10, 55); ctx.fillText('Kills: ' + killCount, 10, 80);
+  ctx.textAlign = 'center'; ctx.fillText('⏱ ' + Math.floor(timer), 350, 30);
+  ctx.textAlign = 'right'; ctx.font = '24px Arial';
+  let livesText = ''; for (let i=0; i<lives; i++) livesText += '❤️'; ctx.fillText(livesText, 680, 35);
+
+  if (isPaused) { ctx.fillStyle = 'rgba(0,0,0,0.7)'; ctx.fillRect(0, 0, 700, 450); ctx.fillStyle = 'white'; ctx.font = 'bold 60px Arial'; ctx.textAlign = 'center'; ctx.fillText('⏸ PAUSED', 350, 225); }
+  if (isGameOver) { ctx.fillStyle = 'rgba(0,0,0,0.8)'; ctx.fillRect(0, 0, 700, 450); ctx.fillStyle = '#e74c3c'; ctx.font = 'bold 70px Arial'; ctx.textAlign = 'center'; ctx.fillText('💀 GAME OVER!', 350, 200); ctx.fillStyle = 'white'; ctx.font = 'bold 25px Arial'; ctx.fillText('دکمه دوباره را بزن', 350, 270); }
+  if (isWin) { ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(0, 0, 700, 450); ctx.fillStyle = '#f1c40f'; ctx.font = 'bold 55px Arial'; ctx.textAlign = 'center'; ctx.fillText('🎉 LEVEL COMPLETE!', 350, 200); ctx.fillStyle = 'white'; ctx.font = 'bold 25px Arial'; ctx.fillText('دکمه ادامه را بزن', 350, 270); }
+}
+
+// ==========================================
+// منو و دکمه‌ها
+// ==========================================
+canvas.addEventListener('click', function(e) {
+  if (!isStartMenu) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = (e.clientX - rect.left) * (700 / rect.width);
+  const y = (e.clientY - rect.top) * (450 / rect.height);
+  if (x > 250 && x < 450 && y > 260 && y < 320) startGame();
+  if (x > 250 && x < 450 && y > 340 && y < 400) alert('🔹 برای قارچ: به سمت چپ برید و قارچ روی زمین رو بردارید!\n🔹 پرش جدید: خیلی بلندتر شده!');
+});
+btnStop.addEventListener('click', () => { if (isGameOver || isStartMenu) return; isPaused = !isPaused; btnStop.innerText = isPaused ? '▶ ادامه' : '⏸ توقف'; });
+btnRestart.addEventListener('click', resetGame);
+btnNext.addEventListener('click', goToNextLevel);
+
+function loop() { update(); draw(); requestAnimationFrame(loop); }
+loop();
+</script>
+</body>
+</html>
